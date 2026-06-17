@@ -1,0 +1,224 @@
+# =============================================================================
+# NetworkPolicies — default-deny namespace with explicit allow rules.
+#
+# Topology:
+#   internet → Ingress → vms-backend (API/signaling only)
+#   vms-backend ↔ postgres, kafka, minio, redis
+#   vms-backend ↔ zlm-origin (ZLM HTTP API + hook callbacks)
+#   zlm-origin  → vms-backend (hooks), kafka, minio
+#   zlm-edge    → zlm-origin (pull proxy), vms-backend (on_stream_none_reader)
+#   browsers    → zlm-origin (WebRTC UDP/TCP direct — routed by backend signaling)
+# =============================================================================
+
+# Default deny all ingress and egress in the vms namespace
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: vms
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+
+# Allow all pods to reach kube-dns (UDP/TCP 53)
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+  namespace: vms
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+
+# vms-backend: ingress from Ingress controller + egress to all dependencies
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-backend
+  namespace: vms
+spec:
+  podSelector:
+    matchLabels: { app: vms-backend }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # From Ingress controller (adjust namespace/labels for your ingress class)
+    - from:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: ingress-nginx }
+      ports: [{ port: 8080 }]
+    # From ZLM origin pods (hook callbacks)
+    - from:
+        - podSelector: { matchLabels: { app: zlm-origin } }
+        - podSelector: { matchLabels: { app: zlm-edge } }
+      ports: [{ port: 8080 }]
+  egress:
+    - to: [{ podSelector: { matchLabels: { app: postgres } } }]
+      ports: [{ port: 5432 }]
+    - to: [{ podSelector: { matchLabels: { app: kafka } } }]
+      ports: [{ port: 9092 }]
+    - to: [{ podSelector: { matchLabels: { app: minio } } }]
+      ports: [{ port: 9000 }]
+    - to: [{ podSelector: { matchLabels: { app: redis } } }]
+      ports: [{ port: 6379 }]
+    - to: [{ podSelector: { matchLabels: { app: zlm-origin } } }]
+      ports: [{ port: 9080 }]
+
+# postgres: backend + uploader sidecar (writes chunk metadata after MinIO upload)
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-postgres
+  namespace: vms
+spec:
+  podSelector: { matchLabels: { app: postgres } }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: { matchLabels: { app: vms-backend } }
+        - podSelector: { matchLabels: { app: zlm-origin } }
+      ports: [{ port: 5432 }]
+
+# kafka: backend + uploader sidecars
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-kafka
+  namespace: vms
+spec:
+  podSelector: { matchLabels: { app: kafka } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector: { matchLabels: { app: vms-backend } }
+        - podSelector: { matchLabels: { app: zlm-origin } }       # uploader sidecar
+        - podSelector: { matchLabels: { "job-name": kafka-topics } } # topic-init job
+      ports: [{ port: 9092 }]
+    # Inter-broker: replication (9092) + KRaft controller (9093)
+    - from: [{ podSelector: { matchLabels: { app: kafka } } }]
+      ports: [{ port: 9092 }, { port: 9093 }]
+  egress:
+    # Inter-broker: replication (9092) + KRaft controller (9093)
+    - to: [{ podSelector: { matchLabels: { app: kafka } } }]
+      ports: [{ port: 9092 }, { port: 9093 }]
+
+# minio: backend (presign) + uploader sidecar (upload)
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-minio
+  namespace: vms
+spec:
+  podSelector: { matchLabels: { app: minio } }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: { matchLabels: { app: vms-backend } }
+        - podSelector: { matchLabels: { app: zlm-origin } }
+      ports: [{ port: 9000 }]
+
+# redis: backend + uploader sidecar (ShedLock distributed lock)
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-redis
+  namespace: vms
+spec:
+  podSelector: { matchLabels: { app: redis } }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: { matchLabels: { app: vms-backend } }
+        - podSelector: { matchLabels: { app: zlm-origin } }
+      ports: [{ port: 6379 }]
+
+# zlm-origin: ingress hook callbacks from backend, RTSP from cameras (external)
+# and WebRTC from browsers (external). Egress to backend (hooks) + kafka + minio.
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-zlm-origin
+  namespace: vms
+spec:
+  podSelector: { matchLabels: { app: zlm-origin } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # ZLM API from backend scheduler (addStreamProxy / delStreamProxy)
+    - from: [{ podSelector: { matchLabels: { app: vms-backend } } }]
+      ports: [{ port: 9080 }]
+    # Pull proxy from edge tier
+    - from: [{ podSelector: { matchLabels: { app: zlm-edge } } }]
+      ports: [{ port: 9080 }, { port: 1935 }]
+    # RTSP from cameras and WebRTC from browsers — external sources
+    - ports:
+        - { port: 554 }
+        - { port: 1935 }
+        - { port: 8000, protocol: UDP }
+        - { port: 8000, protocol: TCP }
+  egress:
+    # Hook callbacks to backend
+    - to: [{ podSelector: { matchLabels: { app: vms-backend } } }]
+      ports: [{ port: 8080 }]
+    # Uploader sidecar → kafka
+    - to: [{ podSelector: { matchLabels: { app: kafka } } }]
+      ports: [{ port: 9092 }]
+    # Uploader sidecar → minio
+    - to: [{ podSelector: { matchLabels: { app: minio } } }]
+      ports: [{ port: 9000 }]
+    # Uploader sidecar → postgres (recording_chunks table)
+    - to: [{ podSelector: { matchLabels: { app: postgres } } }]
+      ports: [{ port: 5432 }]
+    # Redis (ShedLock in uploader)
+    - to: [{ podSelector: { matchLabels: { app: redis } } }]
+      ports: [{ port: 6379 }]
+    # External: RTSP pulls from cameras on the network
+    - ports:
+        - { port: 554 }
+        - { port: 8554 }
+
+# kafka-topics init job: needs egress to kafka to create topics
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-kafka-topics-job
+  namespace: vms
+spec:
+  podSelector:
+    matchLabels: { "job-name": kafka-topics }
+  policyTypes: [Egress]
+  egress:
+    - to: [{ podSelector: { matchLabels: { app: kafka } } }]
+      ports: [{ port: 9092 }]
+
+# zlm-edge: pull from origin, hook to backend
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-zlm-edge
+  namespace: vms
+spec:
+  podSelector: { matchLabels: { app: zlm-edge } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # fMP4/FLV viewers — external
+    - ports: [{ port: 9080 }]
+  egress:
+    # Pull from origin
+    - to: [{ podSelector: { matchLabels: { app: zlm-origin } } }]
+      ports: [{ port: 9080 }, { port: 1935 }]
+    # Hook to backend
+    - to: [{ podSelector: { matchLabels: { app: vms-backend } } }]
+      ports: [{ port: 8080 }]

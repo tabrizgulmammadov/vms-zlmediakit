@@ -1,0 +1,62 @@
+# =============================================================================
+# Kafka topic pre-creation Job.
+#
+# Run after Kafka brokers are ready. Topics are created with explicit partition
+# counts and RF=3 (requires all 3 brokers healthy).
+#
+# Partitioning strategy:
+#   chunk-recorded : partitioned by nodeId (key=nodeId) so each uploader sidecar
+#                    reads its own partition — avoids cross-node filter overhead.
+#                    Partition count = max origin pods (start with 10, expand later).
+#   chunk-stored   : partitioned by cameraId (key=cameraId) for ordered metadata writes.
+#   camera-events  : low-volume audit log; 3 partitions sufficient.
+#
+# Re-apply this Job after scaling origin pods to add partitions:
+#   kubectl delete job kafka-topics -n vms && kubectl apply -f 60-kafka-topics.yaml
+# =============================================================================
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: kafka-topics
+  namespace: vms
+spec:
+  backoffLimit: 10
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: kafka-topics
+          image: apache/kafka:3.8.0
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              BOOTSTRAP="kafka-bootstrap.vms.svc.cluster.local:9092"
+
+              create_topic() {
+                local name=$1 partitions=$2 rf=$3
+                /opt/kafka/bin/kafka-topics.sh \
+                  --bootstrap-server "$BOOTSTRAP" \
+                  --create \
+                  --if-not-exists \
+                  --topic "$name" \
+                  --partitions "$partitions" \
+                  --replication-factor "$rf" \
+                  --config retention.ms=604800000 \
+                  --config min.insync.replicas=2
+                echo "✓ $name"
+              }
+
+              echo "Waiting for Kafka to be ready..."
+              until /opt/kafka/bin/kafka-broker-api-versions.sh \
+                --bootstrap-server "$BOOTSTRAP" > /dev/null 2>&1; do
+                sleep 5
+              done
+
+              create_topic "vms.recording.chunk-recorded"  10  3
+              create_topic "vms.recording.chunk-stored"    20  3
+              create_topic "vms.camera.events"              3  3
+
+              echo "All topics created."
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits:   { cpu: 500m, memory: 512Mi }

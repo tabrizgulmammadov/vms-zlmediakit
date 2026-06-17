@@ -1,0 +1,66 @@
+# PodDisruptionBudgets — guarantee minimum availability during:
+#   * kubectl drain (node maintenance)
+#   * cluster upgrades
+#   * voluntary pod evictions (HPA scale-down, Descheduler)
+#
+# These budgets ensure that disruptions are coordinated, not simultaneous.
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: pdb-kafka
+  namespace: vms
+spec:
+  minAvailable: 2          # keep quorum alive (2 of 3 brokers)
+  selector:
+    matchLabels: { app: kafka }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: pdb-zlm-origin
+  namespace: vms
+spec:
+  minAvailable: 1          # at least 1 origin pod always serving streams
+  selector:
+    matchLabels: { app: zlm-origin }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: pdb-zlm-edge
+  namespace: vms
+spec:
+  minAvailable: 1          # at least 1 edge always available for grid viewers
+  selector:
+    matchLabels: { app: zlm-edge }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: pdb-vms-backend
+  namespace: vms
+spec:
+  minAvailable: 1          # API stays up during rolling deploys
+  selector:
+    matchLabels: { app: vms-backend }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: pdb-postgres
+  namespace: vms
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: { app: postgres }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: pdb-minio
+  namespace: vms
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: { app: minio }

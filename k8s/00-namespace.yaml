@@ -1,0 +1,25 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: vms
+---
+# =============================================================================
+# SECRETS — DO NOT store real values here.
+#
+# Production options (pick one):
+#   a) External Secrets Operator  → pulls from Vault / AWS Secrets Manager
+#   b) Sealed Secrets (kubeseal) → encrypts values safe for git
+#   c) CI pipeline one-shot:
+#        kubectl create secret generic vms-secrets -n vms \
+#          --from-literal=POSTGRES_PASSWORD="$(openssl rand -base64 32)" \
+#          --from-literal=MINIO_ACCESS_KEY="$(openssl rand -hex 12)" \
+#          --from-literal=MINIO_SECRET_KEY="$(openssl rand -base64 32)" \
+#          --from-literal=ZLM_SECRET="$(openssl rand -base64 32)" \
+#          --from-literal=JWT_SECRET="$(openssl rand -base64 64)"
+#
+# Local dev: run  scripts/create-secrets.sh  (reads .env.local, never committed)
+#
+# The Secret MUST exist before applying any other manifest.
+# Required keys: POSTGRES_PASSWORD, MINIO_ACCESS_KEY, MINIO_SECRET_KEY,
+#                ZLM_SECRET, JWT_SECRET
+# =============================================================================

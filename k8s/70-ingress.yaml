@@ -1,0 +1,48 @@
+# =============================================================================
+# Ingress — nginx ingress controller (most common; adjust for your provider).
+#
+# Install ingress-nginx:
+#   kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/controller-v1.11.0/deploy/static/provider/cloud/deploy.yaml
+#
+# For local development with kind:
+#   kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/controller-v1.11.0/deploy/static/provider/kind/deploy.yaml
+#
+# TLS: cert-manager is assumed. Install:
+#   kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.15.0/cert-manager.yaml
+#   Then create a ClusterIssuer for Let's Encrypt (see cert-manager docs).
+# =============================================================================
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: vms-api
+  namespace: vms
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size:       "1m"
+    nginx.ingress.kubernetes.io/proxy-read-timeout:    "30"
+    nginx.ingress.kubernetes.io/proxy-send-timeout:    "30"
+    # Rate limit: 60 req/min per IP to public API (adjust per operator needs)
+    nginx.ingress.kubernetes.io/limit-rps:             "20"
+    nginx.ingress.kubernetes.io/limit-connections:     "20"
+    # Hook endpoints are cluster-internal — block them at ingress
+    nginx.ingress.kubernetes.io/server-snippet: |
+      location /api/zlm/ {
+        deny all;
+      }
+    cert-manager.io/cluster-issuer: "letsencrypt-prod"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: [vms.example.com]
+      secretName: vms-tls
+  rules:
+    - host: vms.example.com
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service: { name: vms-backend, port: { number: 8080 } }
+          - path: /
+            pathType: Prefix
+            backend:
+              service: { name: vms-backend, port: { number: 8080 } }

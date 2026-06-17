@@ -1,0 +1,124 @@
+# =============================================================================
+# ZLM EDGE TIER — stateless Deployment + HPA:
+#   * serves passive grid viewers over HTTP-fMP4/FLV (2-3s latency budget)
+#   * no recording, no ingest ownership; safe to scale freely on CPU
+#   * WebRTC viewers bypass edges — they hit origins directly (no RTC cascade)
+#   * minReplicas: 2 so a single pod restart doesn't drop all grid viewers
+# =============================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: zlm-edge-config
+  namespace: vms
+data:
+  config.ini: |
+    [general]
+    mediaServerId=__POD_NAME__
+    enableVhost=0
+
+    [protocol]
+    enable_rtsp=0
+    enable_rtmp=1
+    enable_hls=0
+    enable_fmp4=1
+    enable_mp4=0
+
+    [hook]
+    enable=1
+    alive_interval=30
+    on_stream_none_reader=http://vms-backend.vms.svc.cluster.local:8080/api/zlm/hooks/on_stream_none_reader?hookSecret=__ZLM_SECRET__
+    on_server_started=
+    on_server_keepalive=
+    on_publish=
+    on_play=
+    on_stream_changed=
+    on_record_mp4=
+    on_flow_report=
+    on_http_access=
+    on_rtsp_auth=
+    on_rtsp_realm=
+    on_shell_login=
+    on_stream_not_found=
+
+    [http]
+    port=9080
+
+    [api]
+    secret=__ZLM_SECRET__
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: zlm-edge
+  namespace: vms
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: zlm-edge } }
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxUnavailable: 1, maxSurge: 1 }
+  template:
+    metadata: { labels: { app: zlm-edge } }
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: zlm
+          image: zlmediakit/zlmediakit:master
+          env:
+            - name: POD_NAME
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - name: ZLM_SECRET
+              valueFrom: { secretKeyRef: { name: vms-secrets, key: ZLM_SECRET } }
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              mkdir -p /opt/media/conf
+              sed -e "s/__POD_NAME__/${POD_NAME}/g" \
+                  -e "s/__ZLM_SECRET__/${ZLM_SECRET}/g" \
+                  /config/config.ini > /opt/media/conf/config.ini
+              exec MediaServer -c /opt/media/conf/config.ini
+          ports:
+            - { name: api, containerPort: 9080 }
+          volumeMounts:
+            - { name: zlm-edge-config, mountPath: /config }
+          readinessProbe:
+            httpGet: { path: /index/api/version, port: 9080 }
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            httpGet: { path: /index/api/version, port: 9080 }
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            failureThreshold: 3
+          resources:
+            requests: { cpu: 500m, memory: 512Mi }
+            limits:   { cpu: "2",  memory: 2Gi }
+      volumes:
+        - name: zlm-edge-config
+          configMap: { name: zlm-edge-config }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: zlm-edge, namespace: vms }
+spec:
+  selector: { app: zlm-edge }
+  ports: [{ name: api, port: 9080 }]
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: zlm-edge
+  namespace: vms
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: zlm-edge }
+  minReplicas: 2
+  maxReplicas: 20
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: { type: Utilization, averageUtilization: 70 }
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 120   # don't thrash on brief CPU dips

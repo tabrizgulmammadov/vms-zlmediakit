@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VMS — Live</title>
+<style>
+  :root{
+    --bg:#0d1117; --panel:#161b22; --line:#21262d;
+    --text:#e6edf3; --muted:#8b949e; --live:#3fb950; --err:#f85149;
+    font-family:ui-monospace,'SF Mono',Menlo,monospace;
+  }
+  *{box-sizing:border-box;margin:0}
+  body{background:var(--bg);color:var(--text);min-height:100vh;padding:24px}
+  header{display:flex;align-items:baseline;gap:12px;margin-bottom:20px}
+  h1{font-size:15px;font-weight:600;letter-spacing:.08em;text-transform:uppercase}
+  header span{color:var(--muted);font-size:12px}
+
+  .row{display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap;align-items:center}
+  label{color:var(--muted);font-size:12px;white-space:nowrap}
+  input,button{
+    background:var(--panel);border:1px solid var(--line);color:var(--text);
+    padding:7px 11px;font:inherit;font-size:13px;border-radius:4px;
+  }
+  input{min-width:0}
+  input.wide{width:320px}
+  input.med{width:160px}
+  input.sm{width:80px}
+  button{cursor:pointer;white-space:nowrap}
+  button:hover{border-color:var(--muted)}
+  button.primary{border-color:#388bfd;color:#388bfd}
+  button.primary:hover{background:#1c2d4a}
+  button:focus-visible,input:focus-visible{outline:2px solid var(--live);outline-offset:1px}
+
+  .stage{background:#000;border:1px solid var(--line);border-radius:6px;overflow:hidden;max-width:960px;margin-top:4px}
+  video{display:block;width:100%;aspect-ratio:16/9;background:#000}
+  .statusbar{display:flex;gap:16px;padding:8px 12px;border-top:1px solid var(--line);
+             background:var(--panel);font-size:12px;color:var(--muted);flex-wrap:wrap}
+  .dot{display:inline-block;width:8px;height:8px;border-radius:50%;
+       background:var(--muted);margin-right:6px;flex-shrink:0}
+  .dot.live{background:var(--live)} .dot.err{background:var(--err)} .dot.connecting{background:#f0883e}
+
+  #log{margin-top:12px;font-size:11px;color:var(--muted);white-space:pre-wrap;
+       max-width:960px;max-height:160px;overflow-y:auto;
+       background:var(--panel);border:1px solid var(--line);border-radius:4px;padding:10px}
+  .divider{border:none;border-top:1px solid var(--line);margin:14px 0}
+  .hint{font-size:11px;color:var(--muted)}
+</style>
+</head>
+<body>
+<header>
+  <h1>VMS Live</h1>
+  <span>WebRTC WHEP · via backend proxy</span>
+</header>
+
+<div class="row">
+  <label>Backend URL</label>
+  <input id="backendUrl" class="med" value="http://localhost:30080"
+         title="VMS backend (kubectl -n vms port-forward svc/vms-backend 30080:8080)">
+  <label>Camera ID</label>
+  <input id="cameraId" class="sm" value="1" title="Numeric camera ID from the VMS database">
+  <label>Profile</label>
+  <input id="profile" class="sm" value="main" title="main or sub (substream)">
+</div>
+<div class="row">
+  <label>API token</label>
+  <input id="apiToken" class="wide" type="password" placeholder="Bearer JWT from VMS backend">
+</div>
+<div class="row">
+  <button id="play" class="primary">▶ Play WebRTC</button>
+  <button id="playFmp4">▶ Play fMP4 (fallback)</button>
+  <button id="stop">■ Stop</button>
+  <span class="hint" id="endpointHint"></span>
+</div>
+
+<div class="stage">
+  <video id="video" autoplay muted playsinline controls></video>
+  <div class="statusbar">
+    <span><span class="dot" id="dot"></span><span id="state">idle</span></span>
+    <span id="codec"></span>
+    <span id="res"></span>
+    <span id="lat"></span>
+  </div>
+</div>
+<div id="log"></div>
+
+<hr class="divider">
+<div class="hint" style="line-height:1.9">
+  <strong style="color:var(--text)">Production flow</strong><br>
+  1. Port-forward backend: <code>kubectl -n vms port-forward svc/vms-backend 30080:8080</code><br>
+  2. Port-forward ZLM WebRTC port: <code>kubectl -n vms port-forward pod/zlm-origin-0 8000:8000</code><br>
+  3. Enter your API JWT (long-lived token signed with JWT_SECRET) and Camera ID<br>
+  4. Click <strong>▶ Play WebRTC</strong><br><br>
+  <strong style="color:var(--text)">How it works</strong><br>
+  Browser SDP offer → <code>POST /api/play/webrtc/{cameraId}</code> (Authorization: Bearer …) →
+  backend validates JWT, looks up camera's ZLM node, forwards to ZLM with a short-lived play token →
+  ZLM on_play hook validates the token → SDP answer returned → DTLS/SRTP on port 8000
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let pc = null, statsTimer = null;
+
+const log = m => {
+  const el = $('log');
+  el.textContent += `[${new Date().toISOString().slice(11,23)}] ${m}\n`;
+  el.scrollTop = el.scrollHeight;
+};
+const setState = (s, cls) => {
+  $('state').textContent = s;
+  $('dot').className = 'dot ' + (cls || '');
+};
+
+function endpoint() {
+  const base  = $('backendUrl').value.replace(/\/$/, '');
+  const camId = $('cameraId').value.trim();
+  const prof  = $('profile').value.trim() || 'main';
+  const url   = `${base}/api/play/webrtc/${camId}?profile=${prof}`;
+  $('endpointHint').textContent = url;
+  return { base, camId, prof, url };
+}
+
+async function play() {
+  stop();
+  const { url } = endpoint();
+  const token = $('apiToken').value.trim();
+  if (!token) { log('API token is required'); setState('no token', 'err'); return; }
+
+  setState('connecting…', 'connecting');
+  log(`WHEP → ${url}`);
+
+  pc = new RTCPeerConnection({ iceServers: [], iceTransportPolicy: 'all' });
+  pc.addTransceiver('video', { direction: 'recvonly' });
+  pc.addTransceiver('audio', { direction: 'recvonly' });
+
+  pc.ontrack = e => {
+    log(`track: ${e.track.kind}`);
+    if (e.track.kind === 'video') $('video').srcObject = e.streams[0];
+  };
+
+  pc.onicecandidate = e => {
+    if (e.candidate) log(`local ICE: ${e.candidate.candidate.split(' ').slice(0,6).join(' ')}`);
+  };
+
+  pc.onconnectionstatechange = () => {
+    log(`connection: ${pc.connectionState}`);
+    if (pc.connectionState === 'connected') { setState('live', 'live'); startStats(); }
+    if (['failed','disconnected'].includes(pc.connectionState)) setState(pc.connectionState, 'err');
+  };
+
+  pc.oniceconnectionstatechange = () => log(`ICE: ${pc.iceConnectionState}`);
+
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+
+  // Vanilla ICE: wait for gathering to complete so SDP has all local candidates
+  await new Promise(resolve => {
+    if (pc.iceGatheringState === 'complete') { resolve(); return; }
+    pc.onicegatheringstatechange = () => { if (pc.iceGatheringState === 'complete') resolve(); };
+    setTimeout(resolve, 3000);
+  });
+  log(`ICE gathering: ${pc.iceGatheringState}`);
+
+  // POST SDP offer to backend proxy — backend handles ZLM auth internally
+  let sdpAnswer = null;
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/sdp',
+        'Authorization': `Bearer ${token}`,
+      },
+      body: pc.localDescription.sdp,
+    });
+    const body = await res.text();
+    if (res.ok && body.startsWith('v=')) {
+      sdpAnswer = body;
+      log(`SDP answer received (${body.length} bytes)`);
+    } else {
+      log(`${res.status} ${res.statusText}: ${body.slice(0, 200)}`);
+      setState(`${res.status}`, 'err');
+      return;
+    }
+  } catch (e) {
+    log(`fetch error: ${e.message}`);
+    setState('network error', 'err');
+    return;
+  }
+
+  await pc.setRemoteDescription({ type: 'answer', sdp: sdpAnswer });
+  log('remote description set — waiting for ICE…');
+}
+
+async function playFmp4() {
+  stop();
+  const { base, camId } = endpoint();
+  const token = $('apiToken').value.trim();
+  if (!token) { log('API token is required'); setState('no token', 'err'); return; }
+
+  setState('buffering…', 'connecting');
+  try {
+    const res = await fetch(`${base}/api/play/fmp4/${camId}`, {
+      headers: { 'Authorization': `Bearer ${token}` },
+    });
+    if (!res.ok) { log(`fMP4 error: ${res.status}`); setState('error', 'err'); return; }
+    const { url } = await res.json();
+    log(`fMP4 → ${url}`);
+    const v = $('video');
+    v.src = url;
+    v.play()
+      .then(() => setState('live', 'live'))
+      .catch(e => { log(e.message); setState('error', 'err'); });
+  } catch (e) {
+    log(`fMP4 fetch error: ${e.message}`);
+    setState('error', 'err');
+  }
+}
+
+function stop() {
+  clearInterval(statsTimer);
+  if (pc) { pc.close(); pc = null; }
+  const v = $('video');
+  v.srcObject = null; v.src = '';
+  $('codec').textContent = ''; $('res').textContent = ''; $('lat').textContent = '';
+  setState('idle');
+}
+
+async function startStats() {
+  statsTimer = setInterval(async () => {
+    if (!pc) return;
+    const stats = await pc.getStats();
+    stats.forEach(r => {
+      if (r.type === 'inbound-rtp' && r.kind === 'video') {
+        $('codec').textContent = r.decoderImplementation || '';
+        $('res').textContent = r.frameWidth ? `${r.frameWidth}×${r.frameHeight}` : '';
+        $('lat').textContent = r.jitter != null ? `jitter ${(r.jitter*1000).toFixed(0)}ms` : '';
+      }
+    });
+  }, 2000);
+}
+
+$('play').onclick = play;
+$('playFmp4').onclick = playFmp4;
+$('stop').onclick = stop;
+[$('backendUrl'), $('cameraId'), $('profile')].forEach(el => el.addEventListener('input', endpoint));
+
+window.addEventListener('DOMContentLoaded', () => {
+  const saved = sessionStorage.getItem('vmsApiToken');
+  if (saved) $('apiToken').value = saved;
+  endpoint();
+  $('apiToken').addEventListener('input', () => sessionStorage.setItem('vmsApiToken', $('apiToken').value));
+});
+addEventListener('pagehide', stop);
+</script>
+</body>
+</html>

@@ -1,0 +1,14 @@
+# Multi-stage build: backend AND uploader sidecar use this same image
+# (SPRING_PROFILES_ACTIVE selects the role).
+FROM maven:3.9-eclipse-temurin-21 AS build
+WORKDIR /app
+COPY pom.xml .
+RUN mvn -q dependency:go-offline
+COPY src ./src
+RUN mvn -q -DskipTests package
+
+FROM eclipse-temurin:21-jre
+WORKDIR /app
+COPY --from=build /app/target/vms-backend-1.0.0.jar app.jar
+EXPOSE 8080
+ENTRYPOINT ["java","-XX:MaxRAMPercentage=75","-jar","app.jar"]

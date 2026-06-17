@@ -1,0 +1,179 @@
+# =============================================================================
+# ZLM ORIGIN TIER — StatefulSet:
+#   * stable pod identity -> consistent hash ring keys (zlm-origin-0..N)
+#   * owns RTSP ingest (addStreamProxy) + DVR recording
+#   * scales MANUALLY on cameras-per-pod ratio (never via HPA)
+#   * each pod = ZLM container + uploader sidecar sharing /recordings
+#
+# Minimum 2 replicas so a single pod restart doesn't black-hole all streams.
+# When a pod goes down, NodeRegistry marks it stale (30s), and StreamScheduler
+# reassigns its cameras to surviving nodes over <=5 reconcile cycles.
+# =============================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: zlm-config
+  namespace: vms
+data:
+  config.ini: |
+    [general]
+    mediaServerId=__POD_NAME__
+    enableVhost=0
+    flowThreshold=1024
+
+    [protocol]
+    enable_rtsp=1
+    enable_rtmp=1
+    enable_hls=0
+    enable_fmp4=1
+    enable_mp4=0
+    mp4_max_second=1200
+    mp4_as_player=0
+
+    [record]
+    fileBufSize=524288
+    filePath=/recordings
+    fastStart=1
+
+    [rtc]
+    externIP=__HOST_IP__
+    port=8000
+    tcpPort=8000
+    timeoutSec=15
+    preferredCodecV=H264
+
+    [hook]
+    enable=1
+    timeoutSec=10
+    alive_interval=10
+    on_server_started=http://vms-backend.vms.svc.cluster.local:8080/api/zlm/hooks/on_server_started?hookSecret=__ZLM_SECRET__
+    on_server_keepalive=http://vms-backend.vms.svc.cluster.local:8080/api/zlm/hooks/on_server_keepalive?hookSecret=__ZLM_SECRET__
+    on_publish=http://vms-backend.vms.svc.cluster.local:8080/api/zlm/hooks/on_publish?hookSecret=__ZLM_SECRET__
+    on_play=http://vms-backend.vms.svc.cluster.local:8080/api/zlm/hooks/on_play?hookSecret=__ZLM_SECRET__
+    on_stream_changed=http://vms-backend.vms.svc.cluster.local:8080/api/zlm/hooks/on_stream_changed?hookSecret=__ZLM_SECRET__
+    on_stream_none_reader=http://vms-backend.vms.svc.cluster.local:8080/api/zlm/hooks/on_stream_none_reader?hookSecret=__ZLM_SECRET__
+    on_record_mp4=http://vms-backend.vms.svc.cluster.local:8080/api/zlm/hooks/on_record_mp4?hookSecret=__ZLM_SECRET__
+    on_flow_report=
+    on_http_access=
+    on_rtsp_auth=
+    on_rtsp_realm=
+    on_shell_login=
+    on_stream_not_found=
+
+    [http]
+    port=9080
+    sslport=9443
+
+    [api]
+    apiDebug=0
+    secret=__ZLM_SECRET__
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: zlm-origin-headless
+  namespace: vms
+spec:
+  clusterIP: None
+  selector: { app: zlm-origin }
+  ports:
+    - { name: api,  port: 9080 }
+    - { name: rtsp, port: 554 }
+    - { name: rtmp, port: 1935 }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: zlm-origin
+  namespace: vms
+spec:
+  serviceName: zlm-origin-headless
+  replicas: 2                  # minimum 2; scale by cameras/cameras-per-pod
+  podManagementPolicy: Parallel
+  selector: { matchLabels: { app: zlm-origin } }
+  template:
+    metadata: { labels: { app: zlm-origin } }
+    spec:
+      terminationGracePeriodSeconds: 90   # let uploader finish in-flight chunks
+      containers:
+        # ----------------------------- ZLM media server -----------------------------
+        - name: zlm
+          image: zlmediakit/zlmediakit:master
+          env:
+            - name: POD_NAME
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - name: HOST_IP
+              valueFrom: { fieldRef: { fieldPath: status.hostIP } }
+            - name: ZLM_SECRET
+              valueFrom: { secretKeyRef: { name: vms-secrets, key: ZLM_SECRET } }
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              mkdir -p /opt/media/conf
+              sed -e "s/__POD_NAME__/${POD_NAME}/g" \
+                  -e "s/__HOST_IP__/${HOST_IP}/g" \
+                  -e "s/__ZLM_SECRET__/${ZLM_SECRET}/g" \
+                  /config/config.ini > /opt/media/conf/config.ini
+              exec MediaServer -c /opt/media/conf/config.ini
+          ports:
+            - { name: api,     containerPort: 9080 }
+            - { name: rtsp,    containerPort: 554 }
+            - { name: rtmp,    containerPort: 1935 }
+            - { name: rtc-udp, containerPort: 8000, protocol: UDP }
+            - { name: rtc-tcp, containerPort: 8000 }
+          volumeMounts:
+            - { name: recordings, mountPath: /recordings }
+            - { name: zlm-config, mountPath: /config }
+          readinessProbe:
+            httpGet: { path: /index/api/version, port: 9080 }
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            httpGet: { path: /index/api/version, port: 9080 }
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            failureThreshold: 3
+          resources:
+            requests: { cpu: "1",  memory: 1Gi }
+            limits:   { cpu: "4",  memory: 4Gi }
+        # --------------------------- uploader sidecar ---------------------------
+        - name: uploader
+          image: vms-backend:1.0.0
+          imagePullPolicy: IfNotPresent
+          env:
+            - { name: SPRING_PROFILES_ACTIVE, value: uploader }
+            - name: NODE_ID
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - { name: SERVER_PORT,        value: "8081" }
+            - { name: KAFKA_BOOTSTRAP,    value: "kafka-bootstrap.vms.svc.cluster.local:9092" }
+            - { name: MINIO_ENDPOINT,     value: "http://minio.vms.svc.cluster.local:9000" }
+            - { name: SPRING_DATASOURCE_URL, value: "jdbc:postgresql://postgres.vms.svc.cluster.local:5432/vms" }
+            - { name: SPRING_FLYWAY_ENABLED, value: "false" }
+            - { name: SPRING_DATA_REDIS_HOST, value: "redis.vms.svc.cluster.local" }
+            - { name: SPRING_DATA_REDIS_PORT, value: "6379" }
+          envFrom:
+            - secretRef: { name: vms-secrets }          # JWT_SECRET + ZLM_SECRET resolved by VmsProperties
+            - secretRef: { name: vms-uploader-secrets } # MinIO + Postgres creds (scoped)
+          volumeMounts:
+            - { name: recordings, mountPath: /recordings }
+          readinessProbe:
+            httpGet: { path: /actuator/health, port: 8081 }
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /actuator/health, port: 8081 }
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            failureThreshold: 3
+          resources:
+            requests: { cpu: 100m, memory: 384Mi }
+            limits:   { cpu: 500m, memory: 768Mi }
+      volumes:
+        - name: zlm-config
+          configMap: { name: zlm-config }
+  volumeClaimTemplates:
+    - metadata: { name: recordings }
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: { requests: { storage: 10Gi } }

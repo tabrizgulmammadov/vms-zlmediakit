@@ -1,0 +1,70 @@
+# =============================================================================
+# VMS BACKEND — 2 replicas safe because StreamScheduler uses ShedLock (Redis)
+# for distributed leader election: exactly one replica runs reconcile() at a
+# time; the other handles HTTP (webhooks, API, playback signaling) only.
+#
+# Both replicas handle all HTTP endpoints. The reconcile loop is locked via
+# ShedLock: the lock holder runs reconcile(), others skip it and stay idle.
+# =============================================================================
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vms-backend
+  namespace: vms
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vms-backend
+  namespace: vms
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: vms-backend } }
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }  # zero-downtime deploy
+  template:
+    metadata:
+      labels: { app: vms-backend }
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port:   "8080"
+        prometheus.io/path:   "/actuator/prometheus"
+    spec:
+      serviceAccountName: vms-backend
+      terminationGracePeriodSeconds: 35   # > server.shutdown graceful timeout (30s)
+      containers:
+        - name: backend
+          image: vms-backend:1.0.0
+          imagePullPolicy: IfNotPresent
+          env:
+            - { name: SPRING_DATASOURCE_URL, value: "jdbc:postgresql://postgres.vms.svc.cluster.local:5432/vms" }
+            - { name: KAFKA_BOOTSTRAP,      value: "kafka-bootstrap.vms.svc.cluster.local:9092" }
+            - { name: MINIO_ENDPOINT,       value: "http://minio.vms.svc.cluster.local:9000" }
+            - { name: SPRING_DATA_REDIS_HOST, value: "redis.vms.svc.cluster.local" }
+            - { name: SPRING_DATA_REDIS_PORT, value: "6379" }
+            - { name: ZLM_ORIGIN_HEADLESS,  value: "zlm-origin-headless.vms.svc.cluster.local" }
+            - { name: RECORD_CHUNK_SECONDS, value: "600" }
+          envFrom:
+            - secretRef: { name: vms-secrets }
+          ports: [{ containerPort: 8080 }]
+          readinessProbe:
+            httpGet: { path: /actuator/health/readiness, port: 8080 }
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            httpGet: { path: /actuator/health/liveness, port: 8080 }
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            failureThreshold: 3
+          resources:
+            requests: { cpu: 500m, memory: 768Mi }
+            limits:   { cpu: "2",  memory: 1536Mi }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: vms-backend, namespace: vms }
+spec:
+  selector: { app: vms-backend }
+  ports: [{ port: 8080 }]
