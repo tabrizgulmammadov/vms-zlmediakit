@@ -66,12 +66,13 @@ backend/                 Spring Boot app
   src/main/java/com/vms/
     api/                 REST controllers (cameras, playback, archive, ZLM hooks)
     config/              SecurityConfig (JWT + CORS), VmsProperties, HttpConfig, …
-    domain/              Camera, MediaNode JPA entities
+    domain/              Camera, MediaNode, RecordingChunk JPA entities
     kafka/               Kafka producers/consumers (chunk pipeline)
-    media/               ZlmClient, StreamScheduler, NodeRegistry, ConsistentHashRing
+    media/               ZlmClient (ZLMediaKit HTTP API)
     repo/                Spring Data repositories
-    scheduler/           ReconcileScheduler (ShedLock)
+    scheduler/           StreamScheduler (ShedLock), NodeRegistry, ConsistentHashRing
     security/            JwtService, JwtAuthFilter
+    service/             PartitionMaintenance, UploaderSidecar
 
 zlm/
   config.ini             ZLM origin config template — env vars override per pod
