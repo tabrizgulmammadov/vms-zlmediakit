@@ -14,7 +14,7 @@ spring:
     # No fallback default — app must fail fast if secret is missing
     password: ${POSTGRES_PASSWORD}
     hikari:
-      maximum-pool-size: 20
+      maximum-pool-size: 5
       connection-timeout: 5000
       validation-timeout: 3000
 
